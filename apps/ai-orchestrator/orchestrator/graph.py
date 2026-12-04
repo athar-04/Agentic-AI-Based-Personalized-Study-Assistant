@@ -73,6 +73,7 @@ def validate_task(state: OrchestratorState) -> OrchestratorState:
     payload = state.get("payload") or {}
     required = {
         "plan": ("subject",),
+        "study_cycle": ("subject",),
         "tutor": ("message",),
         "tutor_stream": ("message",),
         "quiz": ("subject",),
@@ -124,11 +125,13 @@ async def invoke_agent(state: OrchestratorState, task: str, endpoint: str) -> Or
             )
             response.raise_for_status()
             data = response.json()
-            if not isinstance(data, dict) or data.get("success") is False:
+            if not isinstance(data, dict):
+                raise ValueError("Agent returned a non-object response")
+            if data.get("success") is False:
                 raise ValueError(str(data.get("error", "Agent returned an unsuccessful response")))
             output = data.get("data")
-            if output is None:
-                raise ValueError("Agent response omitted data")
+            if not isinstance(output, dict):
+                raise ValueError("Agent returned a non-object data payload")
             agent_results = {**state.get("agentResults", {}), task: output}
             return {
                 **state,
@@ -235,6 +238,7 @@ async def invoke_revision(state: OrchestratorState) -> OrchestratorState:
                 json={
                     "userId": state["userId"],
                     "topicId": topic_id,
+                    "requestId": state.get("requestId"),
                     "nextRevisionAt": result["output"].get("nextRevisionAt"),
                     "intervalDays": result["output"].get("intervalDays"),
                     "repetitionCount": result["output"].get("repetitionCount"),
@@ -268,7 +272,7 @@ async def invoke_analyzer(state: OrchestratorState) -> OrchestratorState:
         return result
     try:
         async with httpx.AsyncClient(timeout=15) as client:
-            await client.post(
+            response = await client.post(
                 f"{analytics_url}/internal/ai/performance/{state['userId']}/save",
                 json={
                     "weakTopics": result["output"].get("weakTopics", []),
@@ -277,6 +281,7 @@ async def invoke_analyzer(state: OrchestratorState) -> OrchestratorState:
                 },
                 headers={"X-Internal-Secret": secret, "X-Request-ID": state.get("requestId", "")},
             )
+            response.raise_for_status()
     except httpx.HTTPError:
         return {**result, "error": "Persisting analytics recommendations failed", "_transient": True}
     return result
@@ -288,26 +293,54 @@ async def invoke_accessibility(state: OrchestratorState) -> OrchestratorState:
 
 async def invoke_study_cycle(state: OrchestratorState) -> OrchestratorState:
     """Planner -> optional quiz -> revision, with partial output clearly labelled."""
-    state = await invoke_planner({**state, "task": "plan"})
-    if state.get("error"):
-        return {**state, "output": {"partial": False, "error": "Planner failed"}, "workflowTrace": trace(state, "invoke_study_cycle")}
-    combined: dict[str, Any] = {"studyPlan": state.get("output"), "quiz": None, "revision": None, "partial": False}
-    if (state.get("payload") or {}).get("assessment") is True:
-        quiz_state = await invoke_quiz({**state, "task": "quiz", "payload": {
-            "subject": state["payload"]["subject"],
-            "topic": state["payload"].get("topic"),
-            "difficulty": state["payload"].get("difficulty", "INTERMEDIATE"),
-            "questionCount": state["payload"].get("questionCount", 5),
+    payload = state.get("payload") or {}
+    plan_state = await invoke_planner({**state, "task": "plan"})
+    if plan_state.get("error"):
+        return {
+            **state,
+            "error": plan_state["error"],
+            "_transient": plan_state.get("_transient", False),
+            "agentUsed": plan_state.get("agentUsed", "plan"),
+            "output": {
+                "studyPlan": None,
+                "quiz": None,
+                "revision": None,
+                "partial": True,
+                "status": "partial",
+                "plannerError": "Planner failed",
+            },
+            "workflowTrace": trace(plan_state, "invoke_study_cycle"),
+        }
+
+    workflow_state = plan_state
+    failure: str | None = None
+    transient_failure = False
+    combined: dict[str, Any] = {
+        "studyPlan": plan_state.get("output"),
+        "quiz": None,
+        "revision": None,
+        "partial": False,
+    }
+    if payload.get("assessment") is True:
+        quiz_state = await invoke_quiz({**workflow_state, "task": "quiz", "payload": {
+            "subject": payload["subject"],
+            "topic": payload.get("topic"),
+            "difficulty": payload.get("difficulty", "INTERMEDIATE"),
+            "questionCount": payload.get("questionCount", 5),
         }})
+        workflow_state = quiz_state
         if quiz_state.get("error"):
             combined["partial"] = True
             combined["quizError"] = "Quiz agent failed"
+            failure = quiz_state["error"]
+            transient_failure = bool(quiz_state.get("_transient"))
+            workflow_state = {**workflow_state, "error": None, "_transient": False}
         else:
             combined["quiz"] = quiz_state.get("output")
-    persisted_plan = state.get("output", {}).get("plan", {})
+    persisted_plan = plan_state.get("output", {}).get("plan", {})
     planned_topics = persisted_plan.get("topics", []) if isinstance(persisted_plan, dict) else []
-    topic_id = state["payload"].get("topicId") or next((topic.get("id") for topic in planned_topics if isinstance(topic, dict) and topic.get("id")), None)
-    revision_state = await invoke_revision({**state, "task": "revision", "payload": {
+    topic_id = payload.get("topicId") or next((topic.get("id") for topic in planned_topics if isinstance(topic, dict) and topic.get("id")), None)
+    revision_state = await invoke_revision({**workflow_state, "task": "revision", "payload": {
         "topicId": topic_id,
         "sessionId": state["sessionId"],
     }}) if topic_id else None
@@ -317,10 +350,24 @@ async def invoke_study_cycle(state: OrchestratorState) -> OrchestratorState:
     elif revision_state.get("error"):
         combined["partial"] = True
         combined["revisionError"] = "Revision agent failed"
+        failure = failure or revision_state["error"]
+        transient_failure = transient_failure or bool(revision_state.get("_transient"))
+        workflow_state = {**revision_state, "error": None, "_transient": False}
     else:
+        workflow_state = revision_state
         combined["revision"] = revision_state.get("output")
     combined["status"] = "partial" if combined["partial"] else "complete"
-    return {**state, "output": combined, "workflowTrace": trace(state, "invoke_study_cycle")}
+    return {
+        **state,
+        "agentResults": workflow_state.get("agentResults", {}),
+        "agentUsed": "study_cycle",
+        "contextUpdate": workflow_state.get("contextUpdate", {}),
+        "error": failure,
+        "_transient": transient_failure,
+        "_retry_requested": False,
+        "output": combined,
+        "workflowTrace": trace(workflow_state, "invoke_study_cycle"),
+    }
 
 
 def validate_agent_output(state: OrchestratorState) -> OrchestratorState:
@@ -332,6 +379,19 @@ def validate_agent_output(state: OrchestratorState) -> OrchestratorState:
     task = state["task"]
     if task == "plan" and not isinstance(output.get("topics"), list):
         return {**state, "error": "Planner returned malformed topics", "workflowTrace": trace(state, "validate_agent_output")}
+    if task == "study_cycle":
+        study_plan = output.get("studyPlan")
+        if not isinstance(study_plan, dict) or not isinstance(study_plan.get("topics"), list):
+            return {**state, "error": "Study cycle returned a malformed study plan", "workflowTrace": trace(state, "validate_agent_output")}
+        if not isinstance(output.get("partial"), bool):
+            return {**state, "error": "Study cycle returned an invalid partial status", "workflowTrace": trace(state, "validate_agent_output")}
+        expected_status = "partial" if output["partial"] else "complete"
+        if output.get("status") != expected_status:
+            return {**state, "error": "Study cycle returned an inconsistent status", "workflowTrace": trace(state, "validate_agent_output")}
+        if output.get("quiz") is not None and not isinstance(output["quiz"], dict):
+            return {**state, "error": "Study cycle returned an invalid quiz", "workflowTrace": trace(state, "validate_agent_output")}
+        if output.get("revision") is not None and not isinstance(output["revision"], dict):
+            return {**state, "error": "Study cycle returned an invalid revision schedule", "workflowTrace": trace(state, "validate_agent_output")}
     if task == "quiz" and not isinstance(output.get("questions"), list):
         return {**state, "error": "Quiz agent returned malformed questions", "workflowTrace": trace(state, "validate_agent_output")}
     if task == "quiz":
@@ -384,6 +444,8 @@ def handle_error(state: OrchestratorState) -> OrchestratorState:
     retries = state.get("retryCount", 0)
     if state.get("_transient") and retries < MAX_RETRIES:
         return {**state, "retryCount": retries + 1, "error": None, "_transient": False, "_retry_requested": True, "workflowTrace": trace(state, "handle_error_retry")}
+    if state.get("task") == "study_cycle" and isinstance(state.get("output"), dict) and state["output"].get("partial"):
+        return {**state, "_retry_requested": False, "workflowTrace": trace(state, "handle_error")}
     return {**state, "output": None, "_retry_requested": False, "workflowTrace": trace(state, "handle_error")}
 
 

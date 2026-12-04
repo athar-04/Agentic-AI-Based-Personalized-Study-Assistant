@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
@@ -15,6 +16,11 @@ import { applyServerTimeouts, assertProductionConfig, handleShutdown, redactUrl 
 
 const app = express();
 const PORT = process.env.PORT || 4003;
+
+function aiRecommendationKey(userId: string, description: string): string {
+  const normalized = description.replace(/\s+/g, ' ').trim().toLowerCase();
+  return createHash('md5').update(`${userId}:AI_PERFORMANCE:${normalized}`).digest('hex');
+}
 
 app.use(helmet());
 app.use(cors({ origin: (process.env.ALLOWED_ORIGINS || '').split(','), credentials: true }));
@@ -95,8 +101,17 @@ app.post('/internal/ai/performance/:userId/save', async (req, res) => {
   });
   for (const recommendation of recommendations.slice(0, 10)) {
     if (typeof recommendation !== 'string' || !recommendation.trim()) continue;
-    await prisma.recommendation.create({
-      data: { userId: req.params.userId, type: 'AI_PERFORMANCE', title: 'Study recommendation', description: recommendation.slice(0, 1000) },
+    const description = recommendation.trim().slice(0, 1000);
+    await prisma.recommendation.upsert({
+      where: { dedupeKey: aiRecommendationKey(req.params.userId, description) },
+      update: { description },
+      create: {
+        userId: req.params.userId,
+        type: 'AI_PERFORMANCE',
+        title: 'Study recommendation',
+        description,
+        dedupeKey: aiRecommendationKey(req.params.userId, description),
+      },
     });
   }
   res.json({ success: true, data: { persisted: true } });

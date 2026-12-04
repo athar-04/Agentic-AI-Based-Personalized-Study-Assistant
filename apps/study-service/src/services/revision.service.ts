@@ -57,7 +57,7 @@ export class RevisionService {
     const nextRevisionAt = requestedDate && !Number.isNaN(requestedDate.getTime())
       ? requestedDate
       : new Date(Date.now() + dueInDays * DAY_MS);
-    const item = await prisma.revisionItem.create({
+    const inserted = await prisma.revisionItem.createMany({
       data: {
         userId,
         topicId,
@@ -67,8 +67,14 @@ export class RevisionService {
         repetitionCount: Number.isInteger(schedule?.repetitionCount) && schedule!.repetitionCount! >= 0 ? schedule!.repetitionCount! : 0,
         easeFactor: typeof schedule?.easeFactor === 'number' && schedule.easeFactor >= 1.3 ? schedule.easeFactor : 2.5,
       },
+      skipDuplicates: true,
     });
-    return { item, created: true };
+    const item = await prisma.revisionItem.findFirst({
+      where: { userId, topicId, status: 'PENDING' },
+      orderBy: { createdAt: 'asc' },
+    });
+    if (!item) throw new Error('Revision schedule insert did not produce a pending item');
+    return { item, created: inserted.count === 1 };
   }
 
   /**

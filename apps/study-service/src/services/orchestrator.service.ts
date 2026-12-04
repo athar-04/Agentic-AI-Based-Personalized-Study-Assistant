@@ -12,7 +12,7 @@ export async function scheduleRevisionThroughOrchestrator(
   try {
     const response = await axios.post(
       `${process.env.AI_ORCHESTRATOR_URL || 'http://localhost:8000'}/api/revision/schedule`,
-      { topicId, sessionId },
+      { topicId, sessionId, requestId },
       {
         timeout: Number(process.env.AI_ORCHESTRATOR_TIMEOUT_MS || 90_000),
         headers: { Authorization: authorization, 'X-Request-ID': requestId || '' },
@@ -22,4 +22,23 @@ export async function scheduleRevisionThroughOrchestrator(
   } catch {
     throw new ServiceUnavailableError('AI revision scheduler');
   }
+}
+
+export async function retryRevisionScheduleInternally(job: {
+  userId: string;
+  topicId: string;
+  sessionId: string;
+  requestId: string;
+}) {
+  const secret = process.env.INTERNAL_SERVICE_SECRET;
+  if (!secret) throw new ServiceUnavailableError('AI revision scheduler');
+  const response = await axios.post(
+    `${process.env.AI_ORCHESTRATOR_URL || 'http://localhost:8000'}/internal/revision/schedule`,
+    job,
+    {
+      timeout: Number(process.env.AI_ORCHESTRATOR_TIMEOUT_MS || 90_000),
+      headers: { 'X-Internal-Secret': secret, 'X-Request-ID': job.requestId },
+    },
+  );
+  return response.data;
 }

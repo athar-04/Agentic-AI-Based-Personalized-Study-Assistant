@@ -2,7 +2,7 @@ import { after, before, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
-import type { Server } from 'node:http';
+import { createServer, type Server } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
@@ -11,6 +11,7 @@ const { startTestDatabase } = require('../../../scripts/dev/test-db.mjs');
 
 let db: { url: string; stop(): Promise<void> };
 let server: Server;
+let orchestrator: Server;
 let base: string;
 let prisma: typeof import('../src/lib/prisma').prisma;
 let auth: typeof import('@agentic/auth');
@@ -32,12 +33,54 @@ before(async () => {
   const { app } = await import('../src/app');
   ({ prisma } = await import('../src/lib/prisma'));
   auth = await import('@agentic/auth');
+  const { RevisionService } = await import('../src/services/revision.service');
+  orchestrator = createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      void (async () => {
+        const body = JSON.parse(raw || '{}');
+        const internal = req.url === '/internal/revision/schedule';
+        if (req.url !== '/api/revision/schedule' && !internal) {
+          res.writeHead(404).end();
+          return;
+        }
+        if (internal && (
+          req.headers['x-internal-secret'] !== INTERNAL_SECRET
+          || req.headers['x-request-id'] !== body.requestId
+        )) {
+          res.writeHead(404).end();
+          return;
+        }
+        if (!internal && !req.headers.authorization) {
+          res.writeHead(401).end();
+          return;
+        }
+        const topic = await prisma.topic.findUnique({
+          where: { id: body.topicId },
+          include: { plan: { select: { userId: true } } },
+        });
+        if (!topic || (internal && topic.plan.userId !== body.userId)) {
+          res.writeHead(404).end();
+          return;
+        }
+        const result = await new RevisionService().addTopic(topic.plan.userId, body.topicId, 1);
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+          success: true,
+          data: { postgres: { id: result.item.id, topicId: result.item.topicId } },
+        }));
+      })().catch(() => res.writeHead(500).end());
+    });
+  });
+  await new Promise<void>((resolve) => orchestrator.listen(0, '127.0.0.1', resolve));
+  process.env.AI_ORCHESTRATOR_URL = `http://127.0.0.1:${(orchestrator.address() as AddressInfo).port}`;
   server = app.listen(0);
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
 
 after(async () => {
-  server?.close();
+  if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
+  if (orchestrator) await new Promise<void>((resolve) => orchestrator.close(() => resolve()));
   await prisma?.$disconnect();
   await db?.stop();
 });
@@ -99,11 +142,28 @@ describe('student overview', () => {
 
     const s1 = await call('POST', '/study/sessions', token, { planId: plan.id, topicId: topic.id, title: 'Read chapter 4', scheduledAt: new Date().toISOString(), durationMinutes: 30 });
     assert.equal(s1.status, 201, JSON.stringify(s1.body));
-    const done = await call('POST', `/study/sessions/${s1.body.data.id}/complete`, token, { actualMinutes: 25, markTopicComplete: true });
+    const availableOrchestrator = process.env.AI_ORCHESTRATOR_URL;
+    process.env.AI_ORCHESTRATOR_URL = 'http://127.0.0.1:9';
+    let done: Awaited<ReturnType<typeof call>>;
+    try {
+      done = await call('POST', `/study/sessions/${s1.body.data.id}/complete`, token, { actualMinutes: 25, markTopicComplete: true });
+    } finally {
+      process.env.AI_ORCHESTRATOR_URL = availableOrchestrator;
+    }
     assert.equal(done.status, 200);
-    assert.equal(await prisma.revisionItem.count({ where: { userId: user.id, topicId: topic.id } }), 1);
+    assert.equal(await prisma.revisionItem.count({ where: { userId: user.id, topicId: topic.id } }), 0);
+    assert.equal(await prisma.revisionScheduleOutbox.count({ where: { sessionId: s1.body.data.id, processedAt: null } }), 1);
+    await prisma.revisionScheduleOutbox.update({
+      where: { sessionId: s1.body.data.id },
+      data: { nextAttemptAt: new Date(0) },
+    });
+    const { processDueRevisionSchedules } = await import('../src/services/revisionScheduleOutbox.service');
+    await processDueRevisionSchedules();
+    assert.equal(await prisma.revisionItem.count({ where: { userId: user.id, topicId: topic.id, status: 'PENDING' } }), 1);
+    assert.ok((await prisma.revisionScheduleOutbox.findUnique({ where: { sessionId: s1.body.data.id } }))?.processedAt);
     // Completing twice must not double-count.
     await call('POST', `/study/sessions/${s1.body.data.id}/complete`, token, { actualMinutes: 25 });
+    assert.equal(await prisma.revisionItem.count({ where: { userId: user.id, topicId: topic.id, status: 'PENDING' } }), 1);
 
     const later = new Date(Date.now() + 2 * 3600_000).toISOString();
     await call('POST', '/study/sessions', token, { planId: plan.id, title: 'Practice problems', scheduledAt: later, durationMinutes: 45 });
@@ -183,6 +243,24 @@ describe('revision queue', () => {
     assert.equal(forgot.body.data.intervalDays, 1);
 
     assert.equal((await call('POST', `/study/revisions/${upcoming[0].id}/review`, token, { quality: 9 })).status, 400);
+  });
+
+  test('concurrent internal schedule requests create only one pending revision item', async () => {
+    const { user, token } = await student();
+    const plan = await planFor(token);
+    const topic = (await call('POST', `/study/topics/plan/${plan.id}`, token, { title: 'Waves' })).body.data;
+    const body = JSON.stringify({ userId: user.id, topicId: topic.id });
+    const schedule = () => fetch(base + '/internal/ai/revisions/schedule', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-internal-secret': INTERNAL_SECRET },
+      body,
+    });
+
+    const responses = await Promise.all([schedule(), schedule()]);
+    assert.deepEqual(responses.map((response) => response.status), [200, 200]);
+    const bodies = await Promise.all(responses.map((response) => response.json()));
+    assert.equal(bodies.filter((result: any) => result.data.created).length, 1);
+    assert.equal(await prisma.revisionItem.count({ where: { userId: user.id, topicId: topic.id, status: 'PENDING' } }), 1);
   });
 });
 

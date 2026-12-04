@@ -4,6 +4,7 @@ Coordinates all 6 AI agents: Planner, Tutor, Quiz, Revision, Analyzer, Accessibi
 """
 
 import asyncio
+import hmac
 import os
 import time
 import uuid
@@ -11,7 +12,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
@@ -69,6 +70,13 @@ class OrchestrateResponse(BaseModel):
     tokensUsed: int | None = None
 
 
+class InternalRevisionScheduleRequest(BaseModel):
+    userId: str
+    topicId: str
+    sessionId: str | None = None
+    requestId: str
+
+
 # ─── Routes ──────────────────────────────────────────────────
 @app.get("/health")
 async def health():
@@ -79,8 +87,20 @@ async def health():
 async def orchestrate(
     request: OrchestrateRequest,
     background_tasks: BackgroundTasks,
+    http_request: Request,
     user_id: str = Depends(require_user_id),
 ) -> OrchestrateResponse | JSONResponse:
+    session_id = request.sessionId or request.payload.get("sessionId")
+    if request.task == "study_cycle" and not request.requestId and not session_id:
+        raise HTTPException(status_code=400, detail="study_cycle requires a stable requestId or sessionId")
+    request = request.model_copy(update={
+        "requestId": request.requestId or (
+            f"study-cycle:{user_id}:{session_id}"
+            if request.task == "study_cycle" and session_id
+            else http_request.headers.get("x-request-id")
+        ),
+        "sessionId": session_id,
+    })
     return await _run(user_id, request, background_tasks)
 
 
@@ -108,9 +128,16 @@ async def _run(
 
         if result.get("error"):
             # Surface agent failures instead of returning success=True with an error payload.
+            content: dict[str, Any] = {
+                "success": False,
+                "error": result["error"],
+                "agentUsed": result.get("agentUsed", "unknown"),
+            }
+            if request.task == "study_cycle" and isinstance(result.get("output"), dict):
+                content["data"] = result["output"]
             return JSONResponse(
                 status_code=502,
-                content={"success": False, "error": result["error"], "agentUsed": result.get("agentUsed", "unknown")},
+                content=content,
             )
 
         return OrchestrateResponse(
@@ -144,24 +171,56 @@ async def generate_plan(
 
 @app.post("/api/study-cycle")
 async def study_cycle(
-    body: dict[str, Any], background_tasks: BackgroundTasks, user_id: str = Depends(require_user_id)
+    body: dict[str, Any],
+    background_tasks: BackgroundTasks,
+    user_id: str = Depends(require_user_id),
 ):
     body.pop("userId", None)
+    request_id = body.pop("requestId", None)
+    session_id = body.get("sessionId")
+    if not request_id and not session_id:
+        raise HTTPException(status_code=400, detail="study_cycle requires a stable requestId or sessionId")
+    request_id = request_id or f"study-cycle:{user_id}:{session_id}"
     return await _run(
         user_id,
-        OrchestrateRequest(task="study_cycle", payload=body),
+        OrchestrateRequest(task="study_cycle", payload=body, sessionId=session_id, requestId=request_id),
         background_tasks,
     )
 
 
 @app.post("/api/revision/schedule")
 async def schedule_revision(
-    body: dict[str, Any], background_tasks: BackgroundTasks, user_id: str = Depends(require_user_id)
+    body: dict[str, Any],
+    background_tasks: BackgroundTasks,
+    request: Request,
+    user_id: str = Depends(require_user_id),
 ):
     body.pop("userId", None)
+    request_id = body.pop("requestId", None) or request.headers.get("x-request-id")
     return await _run(
         user_id,
-        OrchestrateRequest(task="revision", payload=body),
+        OrchestrateRequest(task="revision", payload=body, sessionId=body.get("sessionId"), requestId=request_id),
+        background_tasks,
+    )
+
+
+@app.post("/internal/revision/schedule")
+async def retry_revision_schedule(
+    body: InternalRevisionScheduleRequest,
+    background_tasks: BackgroundTasks,
+    x_internal_secret: str | None = Header(default=None),
+):
+    expected_secret = os.getenv("INTERNAL_SERVICE_SECRET", "")
+    if not expected_secret or not x_internal_secret or not hmac.compare_digest(x_internal_secret, expected_secret):
+        raise HTTPException(status_code=404, detail="Not found")
+    return await _run(
+        body.userId,
+        OrchestrateRequest(
+            task="revision",
+            payload={"topicId": body.topicId, "sessionId": body.sessionId},
+            sessionId=body.sessionId,
+            requestId=body.requestId,
+        ),
         background_tasks,
     )
 
