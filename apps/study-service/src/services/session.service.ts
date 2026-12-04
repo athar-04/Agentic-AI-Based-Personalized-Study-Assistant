@@ -1,9 +1,8 @@
 import { prisma } from '../lib/prisma';
 import { NotFoundError, AuthorizationError, ValidationError, sessionCreateSchema } from '@agentic/shared';
-import { RevisionService } from './revision.service';
 import { redisClient } from '../lib/redis';
 import { REDIS_CHANNELS } from '@agentic/shared';
-import axios from 'axios';
+import { scheduleRevisionThroughOrchestrator } from './orchestrator.service';
 
 export class SessionService {
   async createSession(userId: string, data: unknown) {
@@ -93,7 +92,7 @@ export class SessionService {
     return this.formatSession(updated);
   }
 
-  async completeSession(sessionId: string, userId: string, data: any) {
+  async completeSession(sessionId: string, userId: string, data: any, authorization?: string, requestId?: string) {
     const session = await prisma.studySession.findUnique({ where: { id: sessionId } });
     if (!session) throw new NotFoundError('Session');
     if (session.userId !== userId) throw new AuthorizationError();
@@ -125,16 +124,13 @@ export class SessionService {
       const marked = await prisma.topic.updateMany({ where: { id: session.topicId, isCompleted: false }, data: { isCompleted: true } });
       if (marked.count === 1) {
         await prisma.studyPlan.update({ where: { id: session.planId }, data: { completedTopics: { increment: 1 } } });
-        await new RevisionService().addTopic(userId, session.topicId, 1);
       }
     }
 
-    // Trigger revision scheduling via AI
+    // The orchestrator invokes the deterministic Revision Agent, then persists its schedule
+    // through the protected Study Service endpoint. PostgreSQL remains the source of truth.
     if (session.topicId) {
-      const revisionUrl = process.env.REVISION_AGENT_URL || 'http://localhost:8004';
-      axios.post(`${revisionUrl}/schedule`, {
-        userId, topicId: session.topicId, sessionId,
-      }).catch(() => {}); // Fire and forget
+      await scheduleRevisionThroughOrchestrator(session.topicId, authorization, requestId, sessionId);
     }
 
     return this.formatSession(updated);

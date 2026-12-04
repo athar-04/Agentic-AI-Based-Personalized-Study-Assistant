@@ -93,3 +93,6 @@ playwright-report/
 # AI coding-assistant files: local only, not part of the project
 CLAUDE.md
 .claude/
+
+# Research paper files
+/paper_ieee/

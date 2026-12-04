@@ -36,7 +36,8 @@ export function isMailCaptureEnabled(): boolean {
 }
 
 const MAX_CAPTURED = 50;
-const captured: CapturedMail[] = [];
+const captureStore = globalThis as typeof globalThis & { __agenticCapturedMail?: CapturedMail[] };
+const captured = captureStore.__agenticCapturedMail ??= [];
 
 export function listCapturedMail(): CapturedMail[] {
   return isMailCaptureEnabled() ? [...captured] : [];

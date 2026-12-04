@@ -3,12 +3,14 @@ TUTOR AGENT — Provides personalized learning support and RAG-based explanation
 Features: Contextual help, Step-by-step explanations, RAG pipeline
 """
 
+import json
 import os
 from typing import Any
 
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from langchain_community.vectorstores import FAISS
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
@@ -27,7 +29,11 @@ llm = ChatOpenAI(
     base_url=os.getenv("OPENAI_BASE_URL") or None,  # e.g. Ollama: http://host.docker.internal:11434/v1
 )
 
-embeddings = OpenAIEmbeddings(api_key=os.getenv("OPENAI_API_KEY"))
+embeddings = OpenAIEmbeddings(
+    model=os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-ada-002"),
+    api_key=os.getenv("OPENAI_API_KEY"),
+    base_url=os.getenv("OPENAI_BASE_URL") or None,
+)
 
 
 class ChatRequest(BaseModel):
@@ -56,7 +62,7 @@ async def health():
 @app.post("/chat")
 async def chat(request: ChatRequest):
     # Basic tutor persona
-    system_prompt = f"""You are a helpful, encouraging AI Tutor. 
+    system_prompt = f"""You are a helpful, encouraging AI Tutor.
 Your goal is to help the student understand concepts through explanations and Socratic questioning.
 User Context: {request.context}
 """
@@ -66,6 +72,24 @@ User Context: {request.context}
     response = await llm.ainvoke(messages)
 
     return {"success": True, "data": {"reply": response.content, "sessionId": request.sessionId}}
+
+
+@app.post("/stream")
+async def stream_chat(request: ChatRequest):
+    system_prompt = f"""You are a helpful, encouraging AI Tutor.
+Your goal is to help the student understand concepts through explanations and Socratic questioning.
+User Context: {request.context}
+"""
+    messages = [SystemMessage(content=system_prompt), HumanMessage(content=request.message)]
+
+    async def chunks():
+        async for chunk in llm.astream(messages):
+            text = getattr(chunk, "content", "")
+            if isinstance(text, str) and text:
+                yield '{"delta":' + json.dumps(text) + "}\n"
+        yield '{"done":true}\n'
+
+    return StreamingResponse(chunks(), media_type="application/x-ndjson")
 
 
 @app.post("/explain")

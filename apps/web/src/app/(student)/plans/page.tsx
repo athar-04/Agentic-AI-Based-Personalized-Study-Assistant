@@ -101,7 +101,7 @@ function CreatePlanForm({ onCancel }: { onCancel: () => void }) {
       ...(form.examDate ? { examDate: new Date(`${form.examDate}T09:00:00`).toISOString() } : {}),
     };
     try {
-      const r = await api<StudyPlan>("POST", mode === "ai" ? "/study/plans/generate-ai" : "/study/plans", body);
+      const r = await api<StudyPlan>("POST", mode === "ai" ? "/ai/plan/generate" : "/study/plans", body);
       router.push(`/plans/${r.data.id}`);
     } catch (err) {
       setError(

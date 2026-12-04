@@ -4,6 +4,7 @@ import { AuthorizationError, ConflictError, NotFoundError } from '@agentic/share
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 export type RevisionFilter = 'due' | 'upcoming' | 'all';
+type InitialSchedule = { nextRevisionAt?: string; intervalDays?: number; repetitionCount?: number; easeFactor?: number };
 
 /**
  * SM-2 spaced repetition (the scheme the schema's easeFactor/intervalDays fields were designed for).
@@ -45,15 +46,27 @@ export class RevisionService {
   }
 
   /** Idempotent per topic: a topic already in the queue is returned, not duplicated. */
-  async addTopic(userId: string, topicId: string, dueInDays = 0) {
+  async addTopic(userId: string, topicId: string, dueInDays = 0, schedule?: InitialSchedule) {
     const topic = await prisma.topic.findUnique({ where: { id: topicId }, include: { plan: { select: { userId: true } } } });
     if (!topic) throw new NotFoundError('Topic');
     if (topic.plan.userId !== userId) throw new AuthorizationError();
 
     const existing = await prisma.revisionItem.findFirst({ where: { userId, topicId, status: 'PENDING' } });
     if (existing) return { item: existing, created: false };
+    const requestedDate = schedule?.nextRevisionAt ? new Date(schedule.nextRevisionAt) : null;
+    const nextRevisionAt = requestedDate && !Number.isNaN(requestedDate.getTime())
+      ? requestedDate
+      : new Date(Date.now() + dueInDays * DAY_MS);
     const item = await prisma.revisionItem.create({
-      data: { userId, topicId, title: topic.title, nextRevisionAt: new Date(Date.now() + dueInDays * DAY_MS) },
+      data: {
+        userId,
+        topicId,
+        title: topic.title,
+        nextRevisionAt,
+        intervalDays: Number.isInteger(schedule?.intervalDays) && schedule!.intervalDays! > 0 ? schedule!.intervalDays! : 1,
+        repetitionCount: Number.isInteger(schedule?.repetitionCount) && schedule!.repetitionCount! >= 0 ? schedule!.repetitionCount! : 0,
+        easeFactor: typeof schedule?.easeFactor === 'number' && schedule.easeFactor >= 1.3 ? schedule.easeFactor : 2.5,
+      },
     });
     return { item, created: true };
   }

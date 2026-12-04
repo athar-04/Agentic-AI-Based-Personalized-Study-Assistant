@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { startTestDatabase } = require('../../../scripts/dev/test-db.mjs');
@@ -12,11 +14,13 @@ let server: Server;
 let base: string;
 let prisma: typeof import('../src/lib/prisma').prisma;
 let auth: typeof import('@agentic/auth');
+const INTERNAL_SECRET = randomBytes(16).toString('hex');
 
 before(async () => {
-  db = await startTestDatabase(54332);
+  db = await startTestDatabase(54338);
   Object.assign(process.env, {
     NODE_ENV: 'test',
+    INTERNAL_SERVICE_SECRET: INTERNAL_SECRET,
     DATABASE_URL: db.url,
     JWT_SECRET: randomBytes(32).toString('hex'),
     REDIS_URL: 'memory',
@@ -89,7 +93,7 @@ describe('student overview', () => {
   });
 
   test('completed sessions drive today, week and streak; the next session is shown', async () => {
-    const { token } = await student();
+    const { user, token } = await student();
     const plan = await planFor(token);
     const topic = (await call('POST', `/study/topics/plan/${plan.id}`, token, { title: 'Entropy' })).body.data;
 
@@ -97,6 +101,7 @@ describe('student overview', () => {
     assert.equal(s1.status, 201, JSON.stringify(s1.body));
     const done = await call('POST', `/study/sessions/${s1.body.data.id}/complete`, token, { actualMinutes: 25, markTopicComplete: true });
     assert.equal(done.status, 200);
+    assert.equal(await prisma.revisionItem.count({ where: { userId: user.id, topicId: topic.id } }), 1);
     // Completing twice must not double-count.
     await call('POST', `/study/sessions/${s1.body.data.id}/complete`, token, { actualMinutes: 25 });
 
@@ -226,5 +231,98 @@ describe('AI planner availability', () => {
     const r = await call('POST', '/study/plans/generate-ai', token, { subject: 'Chemistry' });
     assert.equal(r.status, 503);
     assert.equal(await prisma.studyPlan.count({ where: { userId: user.id } }), 0);
+  });
+
+  describe('orchestrated AI persistence', () => {
+    test('plan persistence is idempotent and creates one plan with topics', async () => {
+      const { user } = await student();
+      const requestId = randomBytes(12).toString('hex');
+      const body = {
+        userId: user.id,
+        requestId,
+        subject: 'Physics',
+        title: 'Physics plan',
+        startDate: new Date().toISOString(),
+        dailyGoalHours: 2,
+        topics: [
+          { title: 'Mechanics', description: 'Motion', bloomLevel: 'UNDERSTAND', estimatedHours: 2 },
+          { title: 'Thermodynamics', description: 'Heat', bloomLevel: 'APPLY', estimatedHours: 3 },
+        ],
+      };
+      const first = await fetch(base + '/internal/ai/plans', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-internal-secret': INTERNAL_SECRET },
+        body: JSON.stringify(body),
+      });
+      assert.equal(first.status, 201);
+      const second = await fetch(base + '/internal/ai/plans', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-internal-secret': INTERNAL_SECRET },
+        body: JSON.stringify(body),
+      });
+      assert.equal(second.status, 200);
+      assert.equal(await prisma.studyPlan.count({ where: { userId: user.id, aiRequestId: requestId } }), 1);
+      assert.equal(await prisma.topic.count({ where: { plan: { userId: user.id, aiRequestId: requestId } } }), 2);
+    });
+
+    test('quiz persistence is idempotent and withholds answers initially', async () => {
+      const { user } = await student();
+      const requestId = randomBytes(12).toString('hex');
+      const generated = {
+        questions: [
+          { questionText: 'What is force?', options: ['Mass', 'Acceleration', 'Mass times acceleration', 'Energy'], correctAnswer: 'Mass times acceleration', explanation: 'Newtonian force', bloomLevel: 'UNDERSTAND' },
+          { questionText: 'What is energy?', options: ['Heat', 'Work', 'Capacity to do work', 'Momentum'], correctAnswer: 'Capacity to do work', explanation: 'Energy definition', bloomLevel: 'UNDERSTAND' },
+        ],
+      };
+      const body = { userId: user.id, requestId, topic: 'Physics', subject: 'Physics', difficulty: 'INTERMEDIATE', questionCount: 2, generated };
+      const post = (url: string) => fetch(base + url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-internal-secret': INTERNAL_SECRET },
+        body: JSON.stringify(body),
+      });
+      const first = await post('/internal/ai/quizzes');
+      assert.equal(first.status, 201);
+      const firstJson = await first.json();
+      assert.equal(JSON.stringify(firstJson).includes('correctAnswer'), false);
+      const second = await post('/internal/ai/quizzes');
+      assert.equal(second.status, 201);
+      assert.equal(await prisma.quiz.count({ where: { aiRequestId: requestId } }), 1);
+      assert.equal(await prisma.question.count({ where: { quiz: { aiRequestId: requestId } } }), 2);
+    });
+
+    test('invalid quiz JSON is rejected without creating records', async () => {
+      const { user } = await student();
+      const requestId = randomBytes(12).toString('hex');
+      const body = {
+        userId: user.id, requestId, topic: 'Physics', subject: 'Physics', difficulty: 'INTERMEDIATE', questionCount: 1,
+        generated: { questions: [{ questionText: 'Bad', options: ['A', 'A', 'B', 'C'], correctAnswer: 'A' }] },
+      };
+      const r = await fetch(base + '/internal/ai/quizzes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-internal-secret': INTERNAL_SECRET },
+        body: JSON.stringify(body),
+      });
+      assert.equal(r.status, 503);
+      assert.equal(await prisma.quiz.count({ where: { aiRequestId: requestId } }), 0);
+    });
+
+    test('legacy quiz route does not persist when the orchestrator is unavailable', async () => {
+      const { token } = await student();
+      const before = await prisma.quiz.count();
+      const r = await call('POST', '/study/ai/quiz', token, { topic: 'Physics', questionCount: 3, difficulty: 'BEGINNER' });
+      assert.equal(r.status, 503);
+      assert.equal(await prisma.quiz.count(), before);
+    });
+
+    test('frontend AI plan and quiz calls use orchestrator routes', () => {
+      const cwd = resolve(process.cwd());
+      const repoRoot = /[\\/]apps[\\/]study-service$/.test(cwd) ? resolve(cwd, '../..') : cwd;
+      const practice = readFileSync(resolve(repoRoot, 'apps/web/src/app/(student)/practice/page.tsx'), 'utf8');
+      const plans = readFileSync(resolve(repoRoot, 'apps/web/src/app/(student)/plans/page.tsx'), 'utf8');
+      assert.match(practice, /\/ai\/quiz\/generate/);
+      assert.doesNotMatch(practice, /\/study\/ai\/quiz/);
+      assert.match(plans, /\/ai\/plan\/generate/);
+      assert.doesNotMatch(plans, /\/study\/plans\/generate-ai/);
+    });
   });
 });

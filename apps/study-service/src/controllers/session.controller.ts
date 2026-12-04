@@ -57,7 +57,13 @@ export class SessionController {
 
   complete = async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const session = await svc.completeSession(req.params.id as string, req.userId!, req.body);
+      const session = await svc.completeSession(
+        req.params.id as string,
+        req.userId!,
+        req.body,
+        req.headers.authorization,
+        req.requestId,
+      );
       res.json(successResponse(session, 'Session completed'));
     } catch (e) { next(e); }
   };

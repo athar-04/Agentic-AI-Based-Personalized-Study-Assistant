@@ -82,7 +82,7 @@ function messageFrom(body: Envelope<unknown> | null, status: number): string {
 
 // No request waits forever: a stalled connection gets a plain "try again" instead of an endless
 // spinner. AI routes get longer, as the server allows them a 50-second budget.
-const isAiPath = (path: string) => path.startsWith("/study/ai/") || path.includes("generate-ai");
+const isAiPath = (path: string) => path.startsWith("/ai/");
 const timeoutFor = (path: string) => (isAiPath(path) ? 80_000 : 30_000);
 const TIMEOUT_MESSAGE = "The server took too long to respond. Please try again.";
 

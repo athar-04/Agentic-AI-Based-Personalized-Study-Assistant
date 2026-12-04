@@ -19,7 +19,7 @@
     "smoke:local": "tsx --tsconfig apps/user-service/tsconfig.json scripts/dev/smoke.ts",
     "ai:check": "node scripts/dev/ai-check.mjs",
     "lint": "turbo run lint",
-    "test": "turbo run test",
+    "test": "turbo run test --concurrency=1",
     "format": "prettier --write \"**/*.{ts,tsx,js,jsx,json,css,md}\"",
     "postinstall": "node scripts/postinstall.mjs",
     "clean": "turbo run clean && rm -rf node_modules",

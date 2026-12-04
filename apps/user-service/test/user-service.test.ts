@@ -21,6 +21,7 @@ before(async () => {
   const { app } = await import('../src/app');
   ({ prisma } = await import('../src/lib/prisma'));
   mailer = await import('../src/lib/mailer');
+  mailer.clearCapturedMail();
   auth = await import('@agentic/auth');
   server = app.listen(0);
   call = client(server);

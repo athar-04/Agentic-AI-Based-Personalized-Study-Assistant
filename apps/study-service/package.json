@@ -7,7 +7,7 @@
     "build": "tsc",
     "start": "node dist/apps/study-service/src/index.js",
     "lint": "eslint src",
-    "test": "tsx --test --test-concurrency=1 test/*.test.ts",
+    "test": "tsx --test --test-concurrency=1 test/study-service.test.ts && tsx --test --test-concurrency=1 test/ai.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

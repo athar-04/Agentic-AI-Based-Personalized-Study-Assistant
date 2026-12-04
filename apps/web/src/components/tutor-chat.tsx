@@ -60,7 +60,7 @@ export function TutorChat({ initialTopicId = "" }: { initialTopicId?: string }) 
     let started = false;
     let failure: string | null = null;
     try {
-      await apiStream("/study/ai/tutor/stream", { message, history, ...(topicId ? { topicId } : {}) }, (ev) => {
+      await apiStream("/ai/tutor/stream", { message, history, ...(topicId ? { topicId } : {}) }, (ev) => {
         if (typeof ev.delta === "string") {
           const piece = ev.delta;
           if (!started) {

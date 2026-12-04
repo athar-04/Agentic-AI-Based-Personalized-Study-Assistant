@@ -14,7 +14,7 @@ export class AnalyticsController {
 
   getWeakTopics = async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const data = await svc.getWeakTopics(req.params.userId as string, req.userId!);
+      const data = await svc.getWeakTopics(req.params.userId as string, req.userId!, req.headers.authorization);
       res.json(successResponse(data));
     } catch (e) { next(e); }
   };

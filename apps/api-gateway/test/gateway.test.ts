@@ -120,7 +120,7 @@ describe('authentication at the edge', () => {
 
   test('a valid token reaches the service with the identity from the token, not from client headers', async () => {
     seen.length = 0;
-    const r = await call('GET', '/api/v1/study/plans', { token: token('student-1'), headers: { 'x-user-id': 'someone-else', 'x-user-role': 'ADMIN' } });
+    const r = await call('POST', '/api/v1/study/plans', { token: token('student-1'), body: { userId: 'someone-else' }, headers: { 'x-user-id': 'someone-else', 'x-user-role': 'ADMIN' } });
     assert.equal(r.status, 200);
     assert.equal(seen[0].url, '/study/plans');
     assert.equal(seen[0].headers['x-user-id'], 'student-1');

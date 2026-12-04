@@ -3,8 +3,6 @@ import { deleteCache, getCache, setCache } from '../lib/redis';
 import { NotFoundError, AuthorizationError, ValidationError, ServiceUnavailableError, studyPlanSchema } from '@agentic/shared';
 import { REDIS_KEYS } from '@agentic/shared';
 import axios from 'axios';
-import { aiConfigured } from '../lib/ai';
-import { AiService } from './ai.service';
 
 interface TopicInput {
   title: string;
@@ -17,7 +15,7 @@ interface TopicInput {
 const BLOOM_LEVELS = new Set(['REMEMBER', 'UNDERSTAND', 'APPLY', 'ANALYZE', 'EVALUATE', 'CREATE']);
 
 export class StudyPlanService {
-  async createPlan(userId: string, input: unknown, opts: { topics?: TopicInput[]; aiGenerated?: boolean } = {}) {
+  async createPlan(userId: string, input: unknown, opts: { topics?: TopicInput[]; aiGenerated?: boolean; aiRequestId?: string } = {}) {
     // Validate and whitelist: raw bodies must never be spread into Prisma.
     const parsed = studyPlanSchema.safeParse(input);
     if (!parsed.success) {
@@ -30,6 +28,12 @@ export class StudyPlanService {
       data: {
         ...planData,
         aiGenerated: opts.aiGenerated ?? false,
+        aiRequestId: opts.aiRequestId,
+        metadata: opts.aiGenerated ? {
+          source: 'AI_ORCHESTRATOR',
+          model: process.env.OPENAI_MODEL ?? null,
+          workflow: 'plan',
+        } : undefined,
         userId,
         totalTopics: topicsData?.length ?? 0,
         topics: topicsData?.length
@@ -132,48 +136,31 @@ export class StudyPlanService {
     return this.formatPlan(plan);
   }
 
-  async generateAIPlan(userId: string, params: any, authorization?: string) {
-    // Call AI Orchestrator planner agent
+  async generateAIPlan(userId: string, params: any, authorization?: string, requestId?: string) {
+    // Legacy route: thin proxy only. Persistence belongs to the orchestrator's internal Study
+    // Service call, so this method must not create another StudyPlan or Topic set.
     const aiUrl = process.env.AI_ORCHESTRATOR_URL || 'http://localhost:8000';
     if (typeof params?.subject !== 'string' || !params.subject.trim()) {
       throw new ValidationError('subject is required');
     }
-    let aiTopics: TopicInput[] = [];
-
-    // A directly configured AI provider (AI_BASE_URL etc.) takes precedence over the orchestrator.
-    if (aiConfigured()) {
-      aiTopics = await new AiService().draftPlanTopics(params.subject, params.currentLevel);
-    } else try {
-      // The orchestrator authenticates the student from their own bearer token.
+    try {
       const response = await axios.post(`${aiUrl}/api/plan/generate`, {
         subject: params.subject,
         examDate: params.examDate,
         dailyHours: params.dailyGoalHours ?? 2,
         currentLevel: params.currentLevel ?? 'beginner',
-      }, { timeout: 90000, headers: authorization ? { Authorization: authorization } : {} });
-
-      // Orchestrator envelope: { success, data: { topics, schedule, ... } }
-      const topics = response.data?.data?.topics;
-      aiTopics = Array.isArray(topics) ? topics : [];
-    } catch {
-      aiTopics = [];
-    }
-    // Never save an empty plan labelled AI-generated: that would present a failure as an AI result.
-    if (!aiTopics.length) throw new ServiceUnavailableError('AI planner');
-
-    return this.createPlan(
-      userId,
-      {
-        title: params.title ?? `${params.subject} study plan`,
-        subject: params.subject,
-        description: params.description,
-        examDate: params.examDate,
-        startDate: params.startDate ?? new Date().toISOString(),
-        endDate: params.endDate,
+        title: params.title,
+        startDate: params.startDate,
         dailyGoalHours: params.dailyGoalHours,
-      },
-      { topics: aiTopics, aiGenerated: true },
-    );
+        requestId,
+      }, { timeout: 90000, headers: authorization ? { Authorization: authorization } : {} });
+      const persisted = response.data?.data?.plan;
+      if (!persisted) throw new ServiceUnavailableError('AI planner');
+      return persisted;
+    } catch (err: any) {
+      if (err?.response?.status === 503) throw new ServiceUnavailableError('AI planner');
+      throw new ServiceUnavailableError('AI planner');
+    }
   }
 
   async getPlanProgress(planId: string, userId: string) {
