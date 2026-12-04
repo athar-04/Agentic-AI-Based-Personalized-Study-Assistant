@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
@@ -16,6 +17,11 @@ import { applyServerTimeouts, assertProductionConfig, handleShutdown, redactUrl 
 const app = express();
 const PORT = process.env.PORT || 4003;
 
+function aiRecommendationKey(userId: string, description: string): string {
+  const normalized = description.replace(/\s+/g, ' ').trim().toLowerCase();
+  return createHash('md5').update(`${userId}:AI_PERFORMANCE:${normalized}`).digest('hex');
+}
+
 app.use(helmet());
 app.use(cors({ origin: (process.env.ALLOWED_ORIGINS || '').split(','), credentials: true }));
 app.use(express.json({ limit: '100kb' }));
@@ -25,6 +31,90 @@ app.use(morgan('combined', { stream: { write: (m) => logger.info(m.trim()) } }))
 
 app.get('/health', (_req, res) => {
   res.json({ status: 'healthy', service: 'analytics-service', timestamp: new Date().toISOString() });
+});
+
+app.post('/internal/ai/performance/:userId', async (req, res) => {
+  if (!process.env.INTERNAL_SERVICE_SECRET || req.header('x-internal-secret') !== process.env.INTERNAL_SERVICE_SECRET) {
+    res.status(404).json({ success: false, error: 'Not found' });
+    return;
+  }
+  const [quizAttempts, studySessions, plans] = await Promise.all([
+    prisma.quizAttempt.findMany({
+      where: { userId: req.params.userId },
+      orderBy: { completedAt: 'desc' },
+      take: 20,
+      include: { responses: { include: { question: { select: { questionText: true, quizId: true } } } } },
+    }),
+    prisma.studySession.findMany({
+      where: { userId: req.params.userId, status: 'COMPLETED' },
+      orderBy: { completedAt: 'desc' },
+      take: 30,
+    }),
+    prisma.studyPlan.findMany({
+      where: { userId: req.params.userId },
+      include: { topics: true },
+      take: 10,
+    }),
+  ]);
+  res.json({
+    success: true,
+    data: {
+      quizAttempts: quizAttempts.map((attempt) => ({
+        id: attempt.id,
+        score: attempt.score,
+        percentage: attempt.percentage,
+        completedAt: attempt.completedAt,
+        responses: attempt.responses.map((response) => ({
+          isCorrect: response.isCorrect,
+          question: response.question.questionText,
+        })),
+      })),
+      studySessions: studySessions.map((session) => ({
+        id: session.id,
+        durationMinutes: session.actualMinutes ?? session.durationMinutes,
+        completedAt: session.completedAt,
+        topicId: session.topicId,
+      })),
+      plans: plans.map((plan) => ({
+        id: plan.id,
+        subject: plan.subject,
+        completionPercentage: plan.totalTopics ? Math.round(plan.completedTopics / plan.totalTopics * 100) : 0,
+        topics: plan.topics.map((topic) => ({ title: topic.title, isCompleted: topic.isCompleted, bloomLevel: topic.bloomLevel })),
+      })),
+    },
+  });
+});
+
+app.post('/internal/ai/performance/:userId/save', async (req, res) => {
+  if (!process.env.INTERNAL_SERVICE_SECRET || req.header('x-internal-secret') !== process.env.INTERNAL_SERVICE_SECRET) {
+    res.status(404).json({ success: false, error: 'Not found' });
+    return;
+  }
+  const body = req.body as any;
+  const weakTopics = Array.isArray(body.weakTopics) ? body.weakTopics : [];
+  const recommendations = Array.isArray(body.recommendations) ? body.recommendations : [];
+  const readiness = Number.isFinite(Number(body.readinessScore)) ? Math.max(0, Math.min(100, Number(body.readinessScore))) : 0;
+  await prisma.analytics.upsert({
+    where: { userId: req.params.userId },
+    update: { weakTopics, examReadinessScore: readiness },
+    create: { userId: req.params.userId, weakTopics, examReadinessScore: readiness },
+  });
+  for (const recommendation of recommendations.slice(0, 10)) {
+    if (typeof recommendation !== 'string' || !recommendation.trim()) continue;
+    const description = recommendation.trim().slice(0, 1000);
+    await prisma.recommendation.upsert({
+      where: { dedupeKey: aiRecommendationKey(req.params.userId, description) },
+      update: { description },
+      create: {
+        userId: req.params.userId,
+        type: 'AI_PERFORMANCE',
+        title: 'Study recommendation',
+        description,
+        dedupeKey: aiRecommendationKey(req.params.userId, description),
+      },
+    });
+  }
+  res.json({ success: true, data: { persisted: true } });
 });
 
 app.use(requireAuth);

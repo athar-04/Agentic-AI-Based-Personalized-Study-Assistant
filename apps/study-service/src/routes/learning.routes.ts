@@ -3,7 +3,8 @@ import { z } from 'zod';
 import { OverviewService } from '../services/overview.service';
 import { RevisionService, RevisionFilter } from '../services/revision.service';
 import { PracticeService } from '../services/practice.service';
-import { AiService } from '../services/ai.service';
+import axios from 'axios';
+import { scheduleRevisionThroughOrchestrator } from '../services/orchestrator.service';
 import {
   aiQuizSchema,
   tutorSchema,
@@ -18,7 +19,6 @@ import {
 const overview = new OverviewService();
 const revisions = new RevisionService();
 const practice = new PracticeService();
-const ai = new AiService();
 const uuid = z.string().uuid();
 
 const handle = (fn: (req: Request, res: Response) => Promise<void>) =>
@@ -42,8 +42,8 @@ revisionRouter.get('/', handle(async (req, res) => {
 }));
 revisionRouter.post('/', handle(async (req, res) => {
   const { topicId } = parse(revisionCreateSchema, req.body);
-  const { item, created } = await revisions.addTopic(req.userId!, topicId);
-  res.status(created ? 201 : 200).json(successResponse(item, created ? 'Added to revision queue' : 'Already in your revision queue'));
+  const item = await scheduleRevisionThroughOrchestrator(topicId, req.headers.authorization, req.requestId);
+  res.status(201).json(successResponse(item, 'Added to revision queue'));
 }));
 revisionRouter.post('/:id/review', handle(async (req, res) => {
   const { quality } = parse(revisionReviewSchema, req.body);
@@ -83,7 +83,16 @@ practiceRouter.post('/:id/attempts', handle(async (req, res) => {
 export const aiRouter = Router();
 aiRouter.post('/tutor', handle(async (req, res) => {
   const body = parse(tutorSchema, req.body);
-  res.json(successResponse(await ai.tutor(req.userId!, body)));
+  try {
+    const r = await axios.post(`${process.env.AI_ORCHESTRATOR_URL || 'http://localhost:8000'}/api/tutor/chat`, body, {
+      timeout: Number(process.env.AI_ORCHESTRATOR_TIMEOUT_MS || 90000),
+      headers: { Authorization: req.headers.authorization || '', 'X-Request-ID': req.requestId || '' },
+    });
+    res.json(successResponse(r.data?.data?.reply ? { reply: r.data.data.reply } : r.data.data));
+  } catch (err: any) {
+    if (err?.response?.status === 503) throw new AppError('The AI service is unavailable', 503, true, 'AI_UNAVAILABLE');
+    throw new AppError('The AI service is unavailable', 503, true, 'AI_UNAVAILABLE');
+  }
 }));
 /**
  * The tutor's answer as it is written: newline-delimited JSON, {"delta": "..."} per piece, then
@@ -92,7 +101,6 @@ aiRouter.post('/tutor', handle(async (req, res) => {
  */
 aiRouter.post('/tutor/stream', handle(async (req, res) => {
   const body = parse(tutorSchema, req.body);
-  const messages = await ai.tutorMessages(req.userId!, body);
   res.status(200).set({
     'Content-Type': 'application/x-ndjson; charset=utf-8',
     // no-transform stops compression in the proxies from holding the stream back.
@@ -106,8 +114,13 @@ aiRouter.post('/tutor/stream', handle(async (req, res) => {
     if (!res.writableEnded) controller.abort();
   });
   try {
-    await ai.streamTutor(messages, (text) => res.write(JSON.stringify({ delta: text }) + '\n'), controller.signal);
-    res.end(JSON.stringify({ done: true }) + '\n');
+    const r = await axios.post(`${process.env.AI_ORCHESTRATOR_URL || 'http://localhost:8000'}/api/tutor/stream`, body, {
+      timeout: Number(process.env.AI_ORCHESTRATOR_TIMEOUT_MS || 90000),
+      responseType: 'stream',
+      signal: controller.signal,
+      headers: { Authorization: req.headers.authorization || '', 'X-Request-ID': req.requestId || '' },
+    });
+    r.data.pipe(res);
   } catch (err) {
     if (res.writableEnded || controller.signal.aborted) return;
     const known = err instanceof AppError && err.isOperational;
@@ -116,5 +129,13 @@ aiRouter.post('/tutor/stream', handle(async (req, res) => {
 }));
 aiRouter.post('/quiz', handle(async (req, res) => {
   const body = parse(aiQuizSchema, req.body);
-  res.status(201).json(successResponse(await ai.generateQuiz(req.userId!, body), 'Quiz ready'));
+  try {
+    const r = await axios.post(`${process.env.AI_ORCHESTRATOR_URL || 'http://localhost:8000'}/api/quiz/generate`, { ...body, requestId: req.requestId }, {
+      timeout: Number(process.env.AI_ORCHESTRATOR_TIMEOUT_MS || 90000),
+      headers: { Authorization: req.headers.authorization || '', 'X-Request-ID': req.requestId || '' },
+    });
+    res.status(201).json(successResponse(r.data?.data, 'Quiz ready'));
+  } catch {
+    throw new AppError('The AI quiz service is unavailable', 503, true, 'AI_UNAVAILABLE');
+  }
 }));

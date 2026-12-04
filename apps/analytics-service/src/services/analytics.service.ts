@@ -46,19 +46,20 @@ export class AnalyticsService {
     };
   }
 
-  async getWeakTopics(userId: string, requesterId: string) {
+  async getWeakTopics(userId: string, requesterId: string, authorization?: string) {
     this.assertAccess(userId, requesterId);
-    const analytics = await prisma.analytics.findUnique({ where: { userId } });
-    const weakTopics = (analytics?.weakTopics as any[]) ?? [];
-
-    // Call analyzer agent for enriched analysis
-    const analyzerUrl = process.env.ANALYZER_AGENT_URL || 'http://localhost:8005';
+    // Analysis always goes through the orchestrator; this service never calls an agent directly.
+    const orchestratorUrl = process.env.AI_ORCHESTRATOR_URL || 'http://localhost:8000';
     try {
-      const res = await axios.post(`${analyzerUrl}/analyze/weak-topics`, { userId }, { timeout: 10000 });
-      return res.data?.weakTopics ?? weakTopics;
+      await axios.post(`${orchestratorUrl}/api/analyze/performance`, {}, {
+        timeout: 90_000,
+        headers: authorization ? { Authorization: authorization } : {},
+      });
     } catch {
-      return weakTopics;
+      // The most recent persisted analysis remains useful when the AI service is unavailable.
     }
+    const analytics = await prisma.analytics.findUnique({ where: { userId } });
+    return (analytics?.weakTopics as any[]) ?? [];
   }
 
   async getStudyHeatmap(userId: string, requesterId: string, days: number) {

@@ -4,7 +4,7 @@ import { successResponse } from '@agentic/shared';
 import { NotFoundError, AuthorizationError, ValidationError } from '@agentic/shared';
 import { deleteCache } from '../lib/redis';
 import { REDIS_KEYS } from '@agentic/shared';
-import { RevisionService } from '../services/revision.service';
+import { scheduleRevisionThroughOrchestrator } from '../services/orchestrator.service';
 
 // Fields a client may set on a topic. Everything else (planId, isCompleted, order, id) is server-managed.
 const EDITABLE_FIELDS = ['title', 'description', 'bloomLevel', 'priority', 'estimatedHours'] as const;
@@ -101,8 +101,8 @@ export class TopicController {
         prisma.studyPlan.update({ where: { id: existing.planId }, data: { completedTopics: { increment: 1 } } }),
       ]);
       await deleteCache(REDIS_KEYS.PLAN_CACHE(existing.planId));
-      // Completing a topic schedules its first review for tomorrow.
-      await new RevisionService().addTopic(req.userId!, existing.id, 1);
+      // The orchestrator computes the initial schedule and persists it in PostgreSQL.
+      await scheduleRevisionThroughOrchestrator(existing.id, req.headers.authorization, req.requestId);
       res.json(successResponse(topic, 'Topic marked complete'));
     } catch (e) { next(e); }
   };

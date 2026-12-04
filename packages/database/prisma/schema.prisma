@@ -193,6 +193,7 @@ model AdminAuditLog {
 
 model StudyPlan {
   id             String     @id @default(uuid())
+  aiRequestId    String?    @unique
   userId         String
   title          String
   description    String?
@@ -260,11 +261,31 @@ model StudySession {
 
   plan  StudyPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
   topic Topic?    @relation(fields: [topicId], references: [id])
+  revisionScheduleOutbox RevisionScheduleOutbox?
 
   @@map("study_sessions")
   @@index([planId])
   @@index([userId])
   @@index([scheduledAt])
+}
+
+model RevisionScheduleOutbox {
+  id            String       @id @default(uuid())
+  sessionId     String       @unique
+  userId        String
+  topicId       String
+  requestId     String
+  attempts      Int          @default(0)
+  nextAttemptAt DateTime     @default(now())
+  processedAt   DateTime?
+  lastError     String?
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+
+  session StudySession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@map("revision_schedule_outbox")
+  @@index([processedAt, nextAttemptAt])
 }
 
 // ─────────────────────────────────────────────
@@ -273,6 +294,7 @@ model StudySession {
 
 model Quiz {
   id           String         @id @default(uuid())
+  aiRequestId  String?        @unique
   title        String
   subject      String
   description  String?
@@ -371,6 +393,7 @@ model RevisionItem {
   topic Topic? @relation(fields: [topicId], references: [id])
 
   @@map("revision_items")
+  // The pending-topic uniqueness invariant uses a partial SQL index in the matching migration.
   @@index([userId])
   @@index([nextRevisionAt])
   @@index([status])
@@ -407,6 +430,7 @@ model Analytics {
 
 model Recommendation {
   id          String   @id @default(uuid())
+  dedupeKey   String?  @unique
   userId      String
   type        String
   title       String

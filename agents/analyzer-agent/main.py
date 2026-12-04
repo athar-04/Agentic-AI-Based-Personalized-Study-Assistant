@@ -75,26 +75,26 @@ Return ONLY JSON:
     )
 
     try:
-        content = response.content.strip()
+        content = str(response.content).strip()
         if "```json" in content:
             content = content.split("```json")[1].split("```")[0].strip()
         elif "```" in content:
             content = content.split("```")[1].split("```")[0].strip()
         return {"success": True, "data": json.loads(content)}
-    except Exception as e:
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as e:
         print(f"Analysis Parsing error: {e}")
         return {"success": False, "error": "Failed to parse analysis"}
 
 
 @app.post("/analyze/weak-topics")
 async def weak_topics(body: dict[str, Any]):
-    """Specific endpoint for weak topic detection"""
-    # In a real app, this would fetch data from DB.
-    # Here we simulate with dummy analysis for the API structure.
-    return {
-        "success": True,
-        "weakTopics": [
-            {"topic": "Quantum Mechanics", "score": 45, "recommendation": "Review Wave-Particle Duality"},
-            {"topic": "Organic Chemistry", "score": 58, "recommendation": "Practice Reaction Mechanisms"},
-        ],
-    }
+    """Require real performance input; no fabricated topic scores."""
+    quiz_attempts = body.get("quizAttempts") or []
+    sessions = body.get("studySessions") or []
+    if not isinstance(quiz_attempts, list) or not isinstance(sessions, list):
+        return {"success": False, "error": "Invalid analyzer input"}
+    return await analyze_performance(AnalysisRequest(
+        userId=str(body.get("userId", "")),
+        quizAttempts=quiz_attempts,
+        studySessions=sessions,
+    ))

@@ -11,6 +11,7 @@ export function configureTestEnv(databaseUrl: string) {
     JWT_REFRESH_SECRET: randomBytes(32).toString('hex'),
     REDIS_URL: 'memory',
     MAIL_TRANSPORT: 'capture',
+    REQUIRE_EMAIL_VERIFICATION: 'true',
     ALLOWED_ORIGINS: 'http://localhost:3000',
     APP_URL: 'http://localhost:3000',
     LOG_LEVEL: 'error',

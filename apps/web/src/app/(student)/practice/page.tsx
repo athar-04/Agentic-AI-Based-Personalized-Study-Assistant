@@ -39,7 +39,7 @@ function PracticeContent() {
     setRegenerating(true);
     setAnotherError("");
     try {
-      const r = await api<{ id: string }>("POST", "/study/ai/quiz", lastRequest);
+      const r = await api<{ id: string }>("POST", "/ai/quiz/generate", lastRequest);
       setActiveQuiz(r.data.id);
     } catch (err) {
       setAnotherError(err instanceof ApiError ? err.message : "Couldn't create a new quiz. Please try again.");
@@ -156,7 +156,7 @@ function TopicQuizGenerator({ initialTopicId, onReady }: { initialTopicId: strin
     }
     setBusy(true);
     try {
-      const r = await api<{ id: string }>("POST", "/study/ai/quiz", req);
+      const r = await api<{ id: string }>("POST", "/ai/quiz/generate", req);
       onReady(r.data.id, req);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Couldn't create the quiz. Please try again.");

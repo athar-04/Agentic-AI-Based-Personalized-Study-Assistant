@@ -5,7 +5,7 @@ Uses LangGraph for stateful multi-step planning
 
 import json
 import os
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, TypedDict
 
 from dotenv import load_dotenv
@@ -72,7 +72,7 @@ Return ONLY valid JSON array:
         ]
     )
     try:
-        content = response.content.strip()
+        content = str(response.content).strip()
         if "```json" in content:
             content = content.split("```json")[1].split("```")[0].strip()
         elif "```" in content:
@@ -87,55 +87,15 @@ Return ONLY valid JSON array:
         if not topics:
             raise ValueError("no usable topics")
         return {**state, "generatedTopics": topics}
-    except Exception:
-        # Fallback default topics
-        return {
-            **state,
-            "generatedTopics": [
-                {
-                    "title": f"Introduction to {state['subject']}",
-                    "bloomLevel": "REMEMBER",
-                    "estimatedHours": 1.5,
-                    "description": "Core concepts",
-                    "priority": 1,
-                },
-                {
-                    "title": f"Core Principles of {state['subject']}",
-                    "bloomLevel": "UNDERSTAND",
-                    "estimatedHours": 2.0,
-                    "description": "Fundamental principles",
-                    "priority": 2,
-                },
-                {
-                    "title": "Practical Application",
-                    "bloomLevel": "APPLY",
-                    "estimatedHours": 2.5,
-                    "description": "Hands-on practice",
-                    "priority": 3,
-                },
-                {
-                    "title": "Advanced Topics",
-                    "bloomLevel": "ANALYZE",
-                    "estimatedHours": 3.0,
-                    "description": "Deep analysis",
-                    "priority": 4,
-                },
-                {
-                    "title": "Exam Preparation",
-                    "bloomLevel": "EVALUATE",
-                    "estimatedHours": 2.0,
-                    "description": "Review and synthesis",
-                    "priority": 5,
-                },
-            ],
-        }
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError("Planner LLM did not return a usable JSON topic list") from exc
 
 
 async def create_schedule(state: PlannerState) -> PlannerState:
     """Step 2: Create a day-by-day schedule, packing topics into `dailyHours` per day."""
     topics = state.get("generatedTopics") or []
     daily_hours = state["dailyHours"]
-    start_date = datetime.now()
+    start_date = datetime.now(UTC)
 
     schedule = []
     day = 0
@@ -211,7 +171,7 @@ async def generate_plan(request: PlanRequest):
                 "estimatedDays": len({entry["day"] for entry in result.get("schedule") or []}),
             },
         }
-    except Exception as e:
+    except (RuntimeError, ValueError, TypeError) as e:
         return {"success": False, "error": str(e), "data": {"topics": [], "schedule": []}}
 
 
@@ -224,7 +184,7 @@ async def reschedule_plan(request: dict[str, Any]):
         "success": True,
         "data": {
             "rescheduled": [
-                {**s, "rescheduledDate": (datetime.now() + timedelta(days=i + 1)).strftime("%Y-%m-%d")}
+                {**s, "rescheduledDate": (datetime.now(UTC) + timedelta(days=i + 1)).strftime("%Y-%m-%d")}
                 for i, s in enumerate(missed_sessions[:remaining_days])
             ]
         },

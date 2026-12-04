@@ -1,9 +1,8 @@
 import { prisma } from '../lib/prisma';
 import { NotFoundError, AuthorizationError, ValidationError, sessionCreateSchema } from '@agentic/shared';
-import { RevisionService } from './revision.service';
 import { redisClient } from '../lib/redis';
 import { REDIS_CHANNELS } from '@agentic/shared';
-import axios from 'axios';
+import { deliverRevisionScheduleOutboxItem } from './revisionScheduleOutbox.service';
 
 export class SessionService {
   async createSession(userId: string, data: unknown) {
@@ -93,51 +92,67 @@ export class SessionService {
     return this.formatSession(updated);
   }
 
-  async completeSession(sessionId: string, userId: string, data: any) {
+  async completeSession(sessionId: string, userId: string, data: any, authorization?: string, requestId?: string) {
     const session = await prisma.studySession.findUnique({ where: { id: sessionId } });
     if (!session) throw new NotFoundError('Session');
     if (session.userId !== userId) throw new AuthorizationError();
 
-    // Completing twice must not double-count minutes or analytics.
-    if (session.status === 'COMPLETED') return this.formatSession(session);
+    const alreadyCompleted = session.status === 'COMPLETED';
     const actualMinutes = Number(data?.actualMinutes ?? session.durationMinutes);
-    if (!Number.isInteger(actualMinutes) || actualMinutes < 1 || actualMinutes > 24 * 60) {
+    if (!alreadyCompleted && (!Number.isInteger(actualMinutes) || actualMinutes < 1 || actualMinutes > 24 * 60)) {
       throw new ValidationError('actualMinutes must be a whole number between 1 and 1440');
     }
-    const updated = await prisma.studySession.update({
-      where: { id: sessionId },
-      data: {
-        status: 'COMPLETED',
-        completedAt: new Date(),
-        actualMinutes,
-        notes: typeof data?.notes === 'string' ? data.notes.slice(0, 2000) : session.notes,
-      },
+
+    const completion = await prisma.$transaction(async (tx) => {
+      const current = await tx.studySession.findUnique({ where: { id: sessionId } });
+      if (!current) throw new NotFoundError('Session');
+      if (current.userId !== userId) throw new AuthorizationError();
+
+      const firstCompletion = current.status !== 'COMPLETED';
+      const updated = firstCompletion
+        ? await tx.studySession.update({
+            where: { id: sessionId },
+            data: {
+              status: 'COMPLETED',
+              completedAt: new Date(),
+              actualMinutes,
+              notes: typeof data?.notes === 'string' ? data.notes.slice(0, 2000) : current.notes,
+            },
+          })
+        : current;
+      const outbox = current.topicId
+        ? await tx.revisionScheduleOutbox.upsert({
+            where: { sessionId },
+            create: {
+              sessionId,
+              userId,
+              topicId: current.topicId,
+              requestId: requestId?.trim() || `session-revision-${sessionId}`,
+            },
+            update: {},
+          })
+        : null;
+      return { updated, firstCompletion, outbox };
     });
 
-    // Update analytics via pub/sub
-    await redisClient.publish(REDIS_CHANNELS.SESSION_COMPLETED, JSON.stringify({
-      userId, sessionId, planId: session.planId, actualMinutes, topicId: session.topicId,
-    }));
+    if (completion.firstCompletion) {
+      await redisClient.publish(REDIS_CHANNELS.SESSION_COMPLETED, JSON.stringify({
+        userId, sessionId, planId: session.planId, actualMinutes, topicId: session.topicId,
+      }));
 
-    // If topic linked, check completion
-    if (session.topicId && data?.markTopicComplete) {
-      // Count the topic once, even if several sessions mark it complete.
-      const marked = await prisma.topic.updateMany({ where: { id: session.topicId, isCompleted: false }, data: { isCompleted: true } });
-      if (marked.count === 1) {
-        await prisma.studyPlan.update({ where: { id: session.planId }, data: { completedTopics: { increment: 1 } } });
-        await new RevisionService().addTopic(userId, session.topicId, 1);
+      if (session.topicId && data?.markTopicComplete) {
+        const marked = await prisma.topic.updateMany({ where: { id: session.topicId, isCompleted: false }, data: { isCompleted: true } });
+        if (marked.count === 1) {
+          await prisma.studyPlan.update({ where: { id: session.planId }, data: { completedTopics: { increment: 1 } } });
+        }
       }
     }
 
-    // Trigger revision scheduling via AI
-    if (session.topicId) {
-      const revisionUrl = process.env.REVISION_AGENT_URL || 'http://localhost:8004';
-      axios.post(`${revisionUrl}/schedule`, {
-        userId, topicId: session.topicId, sessionId,
-      }).catch(() => {}); // Fire and forget
+    if (completion.outbox) {
+      await deliverRevisionScheduleOutboxItem(completion.outbox.id, authorization);
     }
 
-    return this.formatSession(updated);
+    return this.formatSession(completion.updated);
   }
 
   async rescheduleSession(sessionId: string, userId: string, newDate: string) {

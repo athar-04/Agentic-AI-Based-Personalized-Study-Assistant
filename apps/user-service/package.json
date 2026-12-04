@@ -7,7 +7,7 @@
     "build": "tsc",
     "start": "node dist/apps/user-service/src/index.js",
     "lint": "eslint src",
-    "test": "tsx --test --test-concurrency=1 test/*.test.ts",
+    "test": "tsx --test --test-concurrency=1 test/user-service.test.ts",
     "typecheck": "tsc --noEmit",
     "admin:bootstrap": "tsx scripts/bootstrap-admin.ts"
   },

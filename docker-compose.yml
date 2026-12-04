@@ -116,6 +116,13 @@ services:
   # ─────────────────────────────────────────────
   api-gateway:
     <<: *node-service
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      ai-orchestrator:
+        condition: service_healthy
     build:
       context: .
       dockerfile: infrastructure/docker/Dockerfile.node
@@ -158,6 +165,13 @@ services:
 
   study-service:
     <<: *node-service
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      ai-orchestrator:
+        condition: service_healthy
     build:
       context: .
       dockerfile: infrastructure/docker/Dockerfile.node
@@ -167,7 +181,7 @@ services:
       <<: *db-env
       PORT: 4002
       AI_ORCHESTRATOR_URL: http://ai-orchestrator:8000
-      REVISION_AGENT_URL: http://revision-agent:8004
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:?Set INTERNAL_SERVICE_SECRET in .env}
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4002/health >/dev/null || exit 1"]
       interval: 15s
@@ -178,6 +192,13 @@ services:
   # Optional: nothing on screen depends on it.
   analytics-service:
     <<: *node-service
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      ai-orchestrator:
+        condition: service_healthy
     build:
       context: .
       dockerfile: infrastructure/docker/Dockerfile.node
@@ -186,7 +207,8 @@ services:
     environment:
       <<: *db-env
       PORT: 4003
-      ANALYZER_AGENT_URL: http://analyzer-agent:8005
+      AI_ORCHESTRATOR_URL: http://ai-orchestrator:8000
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:?Set INTERNAL_SERVICE_SECRET in .env}
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4003/health >/dev/null || exit 1"]
       interval: 15s
@@ -244,10 +266,9 @@ services:
     networks: [agentic-network]
 
   # ─────────────────────────────────────────────
-  # OPTIONAL: Python agents (profile "agents"; they call the paid OpenAI API)
+  # AI orchestration and specialist agents
   # ─────────────────────────────────────────────
   mongo:
-    profiles: ["agents"]
     image: mongo:7.0
     restart: unless-stopped
     environment:
@@ -265,7 +286,6 @@ services:
       start_period: 30s
 
   ai-orchestrator:
-    profiles: ["agents"]
     build:
       context: .
       dockerfile: infrastructure/docker/Dockerfile.python
@@ -275,6 +295,9 @@ services:
     env_file: .env
     environment:
       PORT: 8000
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:?Set INTERNAL_SERVICE_SECRET in .env}
+      STUDY_SERVICE_URL: http://study-service:4002
+      ANALYTICS_SERVICE_URL: http://analytics-service:4003
       MONGODB_URL: mongodb://${MONGO_USER:-mongo}:${MONGO_PASSWORD}@mongo:27017/agentic_ai_logs?authSource=admin
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
       PLANNER_AGENT_URL: http://planner-agent:8001
@@ -291,10 +314,25 @@ services:
         condition: service_healthy
       mongo:
         condition: service_healthy
+      planner-agent:
+        condition: service_healthy
+      tutor-agent:
+        condition: service_healthy
+      quiz-agent:
+        condition: service_healthy
+      revision-agent:
+        condition: service_healthy
+      analyzer-agent:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     networks: [agentic-network]
 
   planner-agent:
-    profiles: ["agents"]
     build:
       context: .
       dockerfile: infrastructure/docker/Dockerfile.python
@@ -305,9 +343,13 @@ services:
     environment:
       PORT: 8001
     networks: [agentic-network]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8001/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
 
   tutor-agent:
-    profiles: ["agents"]
     build:
       context: .
       dockerfile: infrastructure/docker/Dockerfile.python
@@ -321,9 +363,13 @@ services:
       - faiss_data:/app/data/faiss_index
       - uploads_data:/app/uploads
     networks: [agentic-network]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8002/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
 
   quiz-agent:
-    profiles: ["agents"]
     build:
       context: .
       dockerfile: infrastructure/docker/Dockerfile.python
@@ -336,9 +382,13 @@ services:
     volumes:
       - uploads_data:/app/uploads
     networks: [agentic-network]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8003/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
 
   revision-agent:
-    profiles: ["agents"]
     build:
       context: .
       dockerfile: infrastructure/docker/Dockerfile.python
@@ -353,9 +403,13 @@ services:
       redis:
         condition: service_healthy
     networks: [agentic-network]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8004/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
 
   analyzer-agent:
-    profiles: ["agents"]
     build:
       context: .
       dockerfile: infrastructure/docker/Dockerfile.python
@@ -366,9 +420,15 @@ services:
     environment:
       PORT: 8005
     networks: [agentic-network]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8005/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
 
   accessibility-agent:
-    profiles: ["agents"]
+    # Voice/accessibility is intentionally deferred; the core study workflow does not depend on it.
+    profiles: ["voice"]
     build:
       context: .
       dockerfile: infrastructure/docker/Dockerfile.python
@@ -381,6 +441,11 @@ services:
     volumes:
       - uploads_data:/app/uploads
     networks: [agentic-network]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8006/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
 
   celery-worker:
     profiles: ["agents"]
